@@ -123,18 +123,22 @@ void V4L2DevicePoller::devicePollTask() {
 
         bool event_pending = false;
         bool buffers_pending = false;
+        bool no_buffers = false;
 
         ALOGV("Polling device.");
         bool poll_buffers = mPollBuffers.exchange(false);
-        if (!mDevice->poll(true, poll_buffers, &event_pending, &buffers_pending)) {
+        if (!mDevice->poll(true, poll_buffers, &event_pending, &buffers_pending, &no_buffers)) {
             ALOGE("An error occurred while polling, calling error callback");
             mClientTaskTunner->PostTask(FROM_HERE, mErrorCallback);
             return;
         }
 
-        if (poll_buffers && !buffers_pending) {
+        if (poll_buffers && !buffers_pending && !no_buffers) {
             // If buffer polling was requested but the buffers are not pending,
             // then set to poll buffers again in the next iteration.
+            // Not when the device has no buffers at all, as when a paused client holds them, or
+            // when its queue failed: poll() would return at once, over and over again. The next
+            // buffer that is queued schedules a new poll.
             mPollBuffers.exchange(true);
         }
 

@@ -1045,6 +1045,9 @@ bool V4L2Queue::streamon() {
     }
 
     mIsStreaming = true;
+
+    // The poll of buffers that were queued before has ended with POLLERR.
+    if (queuedBuffersCount() > 0) mDevice->schedulePoll();
     reportTraceMetrics();
 
     return true;
@@ -1187,7 +1190,8 @@ int V4L2Device::ioctl(int request, void* arg) {
     return HANDLE_EINTR(::ioctl(mDeviceFd.get(), request, arg));
 }
 
-bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending) {
+bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending,
+                      bool* noBuffers) {
     struct pollfd pollfds[2];
     nfds_t nfds;
     int pollfd = -1;
@@ -1214,6 +1218,7 @@ bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, boo
     }
     *eventPending = (pollfd != -1 && pollfds[pollfd].revents & POLLPRI);
     *buffersPending = (pollfd != -1 && pollfds[pollfd].revents & (POLLIN | POLLOUT));
+    *noBuffers = (pollfd != -1 && pollfds[pollfd].revents & POLLERR);
     return true;
 }
 
