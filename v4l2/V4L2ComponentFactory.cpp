@@ -129,13 +129,16 @@ c2_status_t V4L2ComponentFactory::createInterface(
 
 c2_status_t V4L2ComponentFactory::createEncodeInterface(
         std::shared_ptr<EncodeInterface>* intfImpl) {
-    if (!mCapabilites) {
-        auto codec = V4L2ComponentName::getCodec(mComponentName);
-        if (!codec) {
-            return C2_CORRUPTED;
+    {
+        std::lock_guard<std::mutex> lock(mCapabilitesLock);
+        if (!mCapabilites) {
+            auto codec = V4L2ComponentName::getCodec(mComponentName);
+            if (!codec) {
+                return C2_CORRUPTED;
+            }
+            mCapabilites = std::make_unique<SupportedCapabilities>(
+                    V4L2Device::queryEncodingCapabilities(*codec));
         }
-        mCapabilites = std::make_unique<SupportedCapabilities>(
-                V4L2Device::queryEncodingCapabilities(*codec));
     }
 
     *intfImpl = std::make_shared<EncodeInterface>(mComponentName, mReflector, *mCapabilites);
@@ -148,13 +151,16 @@ c2_status_t V4L2ComponentFactory::createEncodeInterface(
 
 c2_status_t V4L2ComponentFactory::createDecodeInterface(
         std::shared_ptr<DecodeInterface>* intfImpl) {
-    if (!mCapabilites) {
-        auto codec = V4L2ComponentName::getCodec(mComponentName);
-        if (!codec) {
-            return C2_CORRUPTED;
+    {
+        std::lock_guard<std::mutex> lock(mCapabilitesLock);
+        if (!mCapabilites) {
+            auto codec = V4L2ComponentName::getCodec(mComponentName);
+            if (!codec) {
+                return C2_CORRUPTED;
+            }
+            mCapabilites = std::make_unique<SupportedCapabilities>(
+                    V4L2Device::queryDecodingCapabilities(*codec));
         }
-        mCapabilites = std::make_unique<SupportedCapabilities>(
-                V4L2Device::queryDecodingCapabilities(*codec));
     }
 
     *intfImpl = std::make_shared<DecodeInterface>(mComponentName, mReflector, *mCapabilites);

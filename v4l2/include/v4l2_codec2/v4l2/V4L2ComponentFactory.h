@@ -6,6 +6,7 @@
 #define ANDROID_V4L2_CODEC2_V4L2_V4L2_COMPONENT_FACTORY_H
 
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <C2ComponentFactory.h>
@@ -40,6 +41,8 @@ private:
     const std::string mComponentName;
     const bool mIsEncoder;
     std::shared_ptr<C2ReflectorHelper> mReflector;
+    // Set once, for the first component, and not changed after that.
+    std::mutex mCapabilitesLock;
     std::unique_ptr<SupportedCapabilities> mCapabilites;
 };
 
