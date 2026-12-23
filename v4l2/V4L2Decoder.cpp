@@ -9,6 +9,7 @@
 #include <v4l2_codec2/v4l2/V4L2Decoder.h>
 
 #include <stdint.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <vector>
@@ -507,6 +508,10 @@ void V4L2Decoder::pumpDecodeRequest() {
         const int32_t bitstreamId = request.buffer->id;
         ALOGV("QBUF to input queue, bitstreadId=%d", bitstreamId);
         inputBuffer->setTimeStamp({.tv_sec = bitstreamId});
+        // The buffer was allocated by the client, which knows best how large its frames get. Its
+        // own size counts, not the one V4L2 was set up with.
+        const off_t dmabufSize = lseek(request.buffer->dmabuf.handle()->data[0], 0, SEEK_END);
+        if (dmabufSize > 0) inputBuffer->setPlaneSize(0, dmabufSize);
         size_t planeSize = inputBuffer->getPlaneSize(0);
         if (request.buffer->size > planeSize) {
             ALOGE("The input size (%zu) is not enough, we need %zu", planeSize,
