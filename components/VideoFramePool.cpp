@@ -12,6 +12,7 @@
 
 #include <C2BlockInternal.h>
 #include <bufferpool/BufferPoolTypes.h>
+#include <bufferpool2/BufferPoolTypes.h>
 
 #include <android/hardware_buffer.h>
 #include <android/hardware/graphics/common/1.0/types.h>
@@ -26,6 +27,7 @@
 
 using android::hardware::graphics::common::V1_0::BufferUsage;
 using android::hardware::media::bufferpool::BufferPoolData;
+using AidlBufferPoolData = aidl::android::hardware::media::bufferpool2::BufferPoolData;
 
 namespace android {
 
@@ -74,6 +76,19 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
     case V4L2AllocatorId::SECURE_LINEAR: {
         std::shared_ptr<_C2BlockPoolData> blockPoolData =
                 _C2BlockFactory::GetGraphicBlockPoolData(block);
+        if (!blockPoolData) {
+            ALOGE("Obtained C2GraphicBlock does not belong to a pool.");
+            return std::nullopt;
+        }
+        // The AIDL Codec2 HAL gets its blocks from the AIDL buffer pool.
+        if (blockPoolData->getType() == _C2BlockPoolData::TYPE_BUFFERPOOL2) {
+            std::shared_ptr<AidlBufferPoolData> aidlData;
+            if (!_C2BlockFactory::GetBufferPoolData(blockPoolData, &aidlData) || !aidlData) {
+                ALOGE("AIDL BufferPoolData unavailable in block.");
+                return std::nullopt;
+            }
+            return aidlData->mId;
+        }
         if (blockPoolData->getType() != _C2BlockPoolData::TYPE_BUFFERPOOL) {
             ALOGE("Obtained C2GraphicBlock is not bufferpool-backed.");
             return std::nullopt;
