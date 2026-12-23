@@ -2569,7 +2569,8 @@ const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Typ
     }
 
     DeviceInfos deviceInfos;
-    for (int i = 0; i < 10; ++i) {
+    // The number depends on the order in which the drivers start; a camera can take a dozen of them.
+    for (int i = 0; i < 64; ++i) {
         std::string path = base::StringPrintf("%s%d", kVideoDevicePattern, i);
 
         scoped_refptr<V4L2Device> device = V4L2Device::create();
