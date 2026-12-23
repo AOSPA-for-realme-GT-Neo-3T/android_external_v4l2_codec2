@@ -91,6 +91,7 @@ private:
     bool setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt);
 
     void tryFetchVideoFrame();
+    void reuseVideoFrame();
     void onVideoFrameReady(std::optional<VideoFramePool::FrameWithBlockId> frameWithBlockId);
 
     std::optional<size_t> getNumOutputBuffers();

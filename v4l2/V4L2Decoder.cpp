@@ -839,13 +839,27 @@ void V4L2Decoder::tryFetchVideoFrame() {
     // NOTE(b/270003218 and b/297228544): This avoids issues with lack of
     // ability to return all picture buffers on STREAMOFF from VDA and
     // saves on IPC with BufferQueue increasing overall responsiveness.
+    // Avoid recursive calls. The frame stays in the queue until the task runs: when the output
+    // buffers are allocated again in between, the queue is emptied, and the frame must not take
+    // one of the new V4L2 buffers.
+    mTaskRunner->PostTask(FROM_HERE,
+                          ::base::BindOnce(&V4L2Decoder::reuseVideoFrame, mWeakThis));
+}
+
+void V4L2Decoder::reuseVideoFrame() {
+    ALOGV("%s()", __func__);
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+
+    if (mReuseFrameQueue.empty()) {
+        tryFetchVideoFrame();
+        return;
+    }
+
     uint32_t blockId = mReuseFrameQueue.front().first;
     std::unique_ptr<VideoFrame> frame = std::move(mReuseFrameQueue.front().second);
     mReuseFrameQueue.pop();
 
-    // Avoid recursive calls
-    mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&V4L2Decoder::onVideoFrameReady, mWeakThis,
-                                                      std::make_pair(std::move(frame), blockId)));
+    onVideoFrameReady(std::make_pair(std::move(frame), blockId));
 }
 
 void V4L2Decoder::onVideoFrameReady(
