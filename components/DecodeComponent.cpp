@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include <memory>
+#include <thread>
 
 #include <C2.h>
 #include <C2PlatformSupport.h>
@@ -125,6 +126,17 @@ bool isNoShowFrameWork(const C2Work& work, const C2WorkOrdinalStruct& currOrdina
     return smallOrdinal && !outputReturned && !specialWork;
 }
 
+// While the listener reports to the client, it holds a reference to the HAL's component. If the
+// client goes away in the meantime, that is the last one, and the HAL releases the component on its
+// own decoder thread, in the middle of a task. The thread can't wait for itself, and the rest of the
+// task still needs the component. So whoever calls the listener keeps a reference during the call
+// and drops it here. If it is the last one, another thread destroys the component.
+void dropReference(std::shared_ptr<DecodeComponent> component) {
+    if (component.use_count() == 1) {
+        std::thread([component = std::move(component)]() mutable { component.reset(); }).detach();
+    }
+}
+
 }  // namespace
 
 DecodeComponent::DecodeComponent(uint32_t debugStreamId, const std::string& name, c2_node_id_t id,
@@ -221,6 +233,12 @@ c2_status_t DecodeComponent::stop() {
     }
 
     if (mDecoderThread.IsRunning()) {
+        if (mDecoderTaskRunner->RunsTasksInCurrentSequence()) {
+            // Called by the listener, the client is gone. The destructor does the rest, see
+            // dropReference().
+            mComponentState.store(ComponentState::STOPPED);
+            return C2_OK;
+        }
         mDecoderTaskRunner->PostTask(FROM_HERE,
                                      ::base::BindOnce(&DecodeComponent::stopTask, mWeakThis));
         mDecoderThread.Stop();
@@ -257,6 +275,11 @@ c2_status_t DecodeComponent::release() {
     std::lock_guard<std::mutex> lock(mStartStopLock);
 
     if (mDecoderThread.IsRunning()) {
+        if (mDecoderTaskRunner->RunsTasksInCurrentSequence()) {
+            // As in stop().
+            mComponentState.store(ComponentState::RELEASED);
+            return C2_OK;
+        }
         mDecoderTaskRunner->PostTask(FROM_HERE,
                                      ::base::BindOnce(&DecodeComponent::releaseTask, mWeakThis));
         mDecoderThread.Stop();
@@ -768,7 +791,9 @@ bool DecodeComponent::reportWork(std::unique_ptr<C2Work> work) {
     }
     std::list<std::unique_ptr<C2Work>> finishedWorks;
     finishedWorks.emplace_back(std::move(work));
+    auto sharedThis = weak_from_this().lock();
     mListener->onWorkDone_nb(weak_from_this(), std::move(finishedWorks));
+    dropReference(std::move(sharedThis));
     return true;
 }
 
@@ -835,7 +860,9 @@ void DecodeComponent::reportAbandonedWorks() {
             ALOGE("mListener is nullptr, setListener_vb() not called?");
             return;
         }
+        auto sharedThis = weak_from_this().lock();
         mListener->onWorkDone_nb(weak_from_this(), std::move(abandonedWorks));
+        dropReference(std::move(sharedThis));
     }
 }
 
@@ -917,7 +944,9 @@ void DecodeComponent::reportError(c2_status_t error) {
         ALOGE("mListener is nullptr, setListener_vb() not called?");
         return;
     }
+    auto sharedThis = weak_from_this().lock();
     mListener->onError_nb(weak_from_this(), static_cast<uint32_t>(error));
+    dropReference(std::move(sharedThis));
 }
 
 c2_status_t DecodeComponent::announce_nb(const std::vector<C2WorkOutline>& /* items */) {
