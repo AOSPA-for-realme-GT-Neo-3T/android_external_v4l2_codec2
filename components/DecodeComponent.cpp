@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include <linux/videodev2.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <memory>
 
@@ -392,7 +393,7 @@ void DecodeComponent::pumpPendingWorks() {
         const bool isCSDWork = pendingWork->input.flags & C2FrameData::FLAG_CODEC_CONFIG;
         const bool isEmptyWork = pendingWork->input.buffers.front() == nullptr;
         const bool isEOSWork = pendingWork->input.flags & C2FrameData::FLAG_END_OF_STREAM;
-        const C2Work* work = pendingWork.get();
+        C2Work* work = pendingWork.get();
         ALOGV("Process C2Work bitstreamId=%d isCSDWork=%d, isEmptyWork=%d", bitstreamId, isCSDWork,
               isEmptyWork);
 
@@ -449,10 +450,98 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         }
     }
 
+    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::HEVC) {
+        // Qualcomm's video firmware (HFI gen1) takes an HEVC buffer with nothing but parameter sets
+        // for a picture without slices, and waits for an output buffer for that picture before it
+        // reports the resolution of the stream. Send the codec config together with the next frame.
+        if (!keepCodecConfig(linearBlock)) {
+            reportError(C2_CORRUPTED);
+            return;
+        }
+        onDecodeDone(bitstreamId, VideoDecoder::DecodeStatus::kOk);
+        return;
+    }
+
     processWorkBuffer(bitstreamId, linearBlock);
 }
 
-void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work) {
+bool DecodeComponent::keepCodecConfig(const C2ConstLinearBlock& linearBlock) {
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    C2ReadView view = linearBlock.map().get();
+    if (view.error() != C2_OK) {
+        ALOGE("Failed to map the codec config: %d", view.error());
+        return false;
+    }
+
+    // The parameter sets may come in several buffers. A config that is with a frame already is
+    // replaced by the new one.
+    if (mCodecConfigBitstreamId) {
+        mCodecConfig.clear();
+        mCodecConfigBitstreamId.reset();
+    }
+    mCodecConfig.insert(mCodecConfig.end(), view.data(), view.data() + view.capacity());
+    return true;
+}
+
+bool DecodeComponent::prependCodecConfig(C2Work* work) {
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    C2ConstLinearBlock input = work->input.buffers.front()->data().linearBlocks().front();
+    C2ReadView in = input.map().get();
+    if (in.error() != C2_OK) {
+        ALOGE("Failed to map the input buffer: %d", in.error());
+        return false;
+    }
+
+    auto sharedThis = weak_from_this().lock();
+    if (sharedThis == nullptr) {
+        ALOGE("%s(): DecodeComponent instance is destroyed.", __func__);
+        return false;
+    }
+
+    std::shared_ptr<C2BlockPool> pool;
+    c2_status_t status =
+            GetCodec2BlockPool(C2BlockPool::BASIC_LINEAR, std::move(sharedThis), &pool);
+    if (status != C2_OK) {
+        ALOGE("Linear block allocator is invalid: %d", status);
+        return false;
+    }
+
+    const uint32_t size = mCodecConfig.size() + in.capacity();
+    std::shared_ptr<C2LinearBlock> block;
+    status = pool->fetchLinearBlock(
+            size, C2MemoryUsage(C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE), &block);
+    if (status != C2_OK) {
+        ALOGE("Failed to allocate %u bytes for a frame with codec config: %d", size, status);
+        return false;
+    }
+
+    {
+        C2WriteView out = block->map().get();
+        if (out.error() != C2_OK) {
+            ALOGE("Failed to map the frame with codec config: %d", out.error());
+            return false;
+        }
+        memcpy(out.data(), mCodecConfig.data(), mCodecConfig.size());
+        memcpy(out.data() + mCodecConfig.size(), in.data(), in.capacity());
+    }
+
+    // The client gets its buffer back, the copy lives until the frame is decoded.
+    work->input.buffers.front() =
+            C2Buffer::CreateLinearBuffer(block->share(0, size, ::C2Fence()));
+    return true;
+}
+
+void DecodeComponent::processWork(const int32_t bitstreamId, C2Work* work) {
+    if (!mCodecConfig.empty() && !mCodecConfigBitstreamId) {
+        if (!prependCodecConfig(work)) {
+            reportError(C2_NO_MEMORY);
+            return;
+        }
+        mCodecConfigBitstreamId = bitstreamId;
+    }
+
     // If input.buffers is not empty, the buffer should have meaningful content inside.
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
@@ -481,6 +570,12 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
     auto it = mWorksAtDecoder.find(bitstreamId);
     ALOG_ASSERT(it != mWorksAtDecoder.end());
     C2Work* work = it->second.get();
+
+    if (mCodecConfigBitstreamId == bitstreamId) {
+        // The device has the codec config now. After a flush, the next frame has to carry it.
+        if (status == VideoDecoder::DecodeStatus::kOk) mCodecConfig.clear();
+        mCodecConfigBitstreamId.reset();
+    }
 
     switch (status) {
     case VideoDecoder::DecodeStatus::kAborted:

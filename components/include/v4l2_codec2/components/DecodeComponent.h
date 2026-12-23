@@ -7,6 +7,8 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include <C2Component.h>
 #include <C2ComponentFactory.h>
@@ -66,8 +68,13 @@ protected:
     void pumpPendingWorks();
 
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
-    void processWork(const int32_t bitstreamId, const C2Work* work);
+    void processWork(const int32_t bitstreamId, C2Work* work);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
+
+    // Keep the codec config from |linearBlock| for the next frame.
+    bool keepCodecConfig(const C2ConstLinearBlock& linearBlock);
+    // Replace the input buffer of |work| by a copy which starts with the kept codec config.
+    bool prependCodecConfig(C2Work* work);
 
     // Get the buffer pool.
     std::unique_ptr<VideoFramePool> getVideoFramePool(const ui::Size& size,
@@ -111,6 +118,11 @@ protected:
     // The bitstream ID of the works that output frames have been returned from |mDecoder|.
     // The order is display order.
     std::queue<int32_t> mOutputBitstreamIds;
+
+    // The codec config which the device hasn't consumed yet, and the bitstream ID of the frame which
+    // carries it, if there is one already. Only used for HEVC.
+    std::vector<uint8_t> mCodecConfig;
+    std::optional<int32_t> mCodecConfigBitstreamId;
 
     // Set to true when decoding the protected playback.
     bool mIsSecure = false;
