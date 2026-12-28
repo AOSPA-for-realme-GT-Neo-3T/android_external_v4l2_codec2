@@ -589,7 +589,7 @@ bool V4L2Encoder::configureOutputFormat(C2Config::profile_t outputProfile) {
 }
 
 bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
-                                  std::optional<const uint8_t> outputH264Level) {
+                                  std::optional<const uint8_t> outputLevel) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
@@ -607,11 +607,42 @@ bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
     mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE, 1),
                                                 V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, 0)});
 
-    // All controls below are H.264-specific, so we can return here if the profile is not H.264.
+    // All controls below are specific for H.264 and HEVC, other codecs are done here.
     if (outputProfile >= C2Config::PROFILE_AVC_BASELINE &&
         outputProfile <= C2Config::PROFILE_AVC_ENHANCED_MULTIVIEW_DEPTH_HIGH) {
-        return configureH264(outputProfile, outputH264Level);
+        return configureH264(outputProfile, outputLevel);
     }
+    if (outputProfile >= C2Config::PROFILE_HEVC_MAIN &&
+        outputProfile <= C2Config::PROFILE_HEVC_3D_MAIN) {
+        return configureHEVC(outputLevel);
+    }
+
+    return true;
+}
+
+bool V4L2Encoder::configureHEVC(std::optional<const uint8_t> outputLevel) {
+    // The input is always 8 bit, so there is only this profile.
+    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
+                              {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+                                           V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN)})) {
+        ALOGE("Failed setting HEVC profile");
+        return false;
+    }
+
+    std::vector<V4L2ExtCtrl> hevcCtrls;
+
+    // No B-frames, for lowest decoding latency.
+    hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
+    hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 51);
+    hevcCtrls.emplace_back(
+            V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
+            static_cast<int32_t>(outputLevel.value_or(V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1)));
+    // Ask not to put VPS, SPS and PPS into separate bitstream buffers.
+    hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+                           V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+
+    // Ignore return value as these controls are optional.
+    mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, std::move(hevcCtrls));
 
     return true;
 }

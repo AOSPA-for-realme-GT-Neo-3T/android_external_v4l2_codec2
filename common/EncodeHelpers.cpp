@@ -15,6 +15,7 @@
 #include <utils/Log.h>
 
 #include <v4l2_codec2/common/H264NalParser.h>
+#include <v4l2_codec2/common/HEVCNalParser.h>
 
 namespace android {
 
@@ -80,6 +81,26 @@ uint8_t c2LevelToV4L2Level(C2Config::level_t level) {
         return V4L2_MPEG_VIDEO_H264_LEVEL_5_1;
     case C2Config::LEVEL_AVC_5_2:
         return V4L2_MPEG_VIDEO_H264_LEVEL_5_2;
+    case C2Config::LEVEL_HEVC_MAIN_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_1;
+    case C2Config::LEVEL_HEVC_MAIN_2:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_2;
+    case C2Config::LEVEL_HEVC_MAIN_2_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1;
+    case C2Config::LEVEL_HEVC_MAIN_3:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_3;
+    case C2Config::LEVEL_HEVC_MAIN_3_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1;
+    case C2Config::LEVEL_HEVC_MAIN_4:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_4;
+    case C2Config::LEVEL_HEVC_MAIN_4_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1;
+    case C2Config::LEVEL_HEVC_MAIN_5:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_5;
+    case C2Config::LEVEL_HEVC_MAIN_5_1:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1;
+    case C2Config::LEVEL_HEVC_MAIN_5_2:
+        return V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2;
     default:
         ALOGE("Unrecognizable C2 level (value = 0x%x)...", level);
         return 0;
@@ -150,6 +171,39 @@ bool extractCSDInfo(std::unique_ptr<C2StreamInitDataInfo::output>* const csd, co
     *csd = C2StreamInitDataInfo::output::AllocUnique(configDataLength, 0u);
     uint8_t* csdBuffer = (*csd)->m.value;
     return copyNALUPrependingStartCode(sps.data(), sps.size(), &csdBuffer, &configDataLength) &&
+           copyNALUPrependingStartCode(pps.data(), pps.size(), &csdBuffer, &configDataLength);
+}
+
+bool extractHEVCCSDInfo(std::unique_ptr<C2StreamInitDataInfo::output>* const csd,
+                        const uint8_t* data, size_t length) {
+    csd->reset();
+
+    std::vector<uint8_t> vps;
+    std::vector<uint8_t> sps;
+    std::vector<uint8_t> pps;
+    HEVCNalParser parser(data, length);
+    while ((vps.empty() || sps.empty() || pps.empty()) && parser.locateNextNal()) {
+        switch (parser.type()) {
+        case HEVCNalParser::kVPSType:
+            vps.assign(parser.data(), parser.data() + parser.length());
+            break;
+        case HEVCNalParser::kSPSType:
+            sps.assign(parser.data(), parser.data() + parser.length());
+            break;
+        case HEVCNalParser::kPPSType:
+            pps.assign(parser.data(), parser.data() + parser.length());
+            break;
+        }
+    }
+    if (vps.empty() || sps.empty() || pps.empty()) {
+        return false;
+    }
+
+    size_t configDataLength = vps.size() + sps.size() + pps.size() + (3u * kH264StartCodeSize);
+    *csd = C2StreamInitDataInfo::output::AllocUnique(configDataLength, 0u);
+    uint8_t* csdBuffer = (*csd)->m.value;
+    return copyNALUPrependingStartCode(vps.data(), vps.size(), &csdBuffer, &configDataLength) &&
+           copyNALUPrependingStartCode(sps.data(), sps.size(), &csdBuffer, &configDataLength) &&
            copyNALUPrependingStartCode(pps.data(), pps.size(), &csdBuffer, &configDataLength);
 }
 

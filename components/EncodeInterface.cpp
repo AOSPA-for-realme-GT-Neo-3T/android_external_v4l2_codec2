@@ -41,7 +41,38 @@ constexpr uint32_t kDefaultBitrate = 64000;
 // The maximal output bitrate in bits per second. It's the max bitrate of AVC Level4.1.
 // TODO: increase this in the future for supporting higher level/resolution encoding.
 constexpr uint32_t kMaxBitrate = 50000000;
+
+// Limits of the HEVC levels, main tier (ITU-T H.265 tables A.8 and A.9).
+struct HEVCLevelLimits {
+    C2Config::level_t level;
+    uint64_t maxLumaPS;  // luma samples per picture
+    double maxLumaSR;    // luma samples per second
+    uint32_t maxBR;      // bits per second
+};
+
+constexpr HEVCLevelLimits kHEVCLimits[] = {
+        {C2Config::LEVEL_HEVC_MAIN_1, 36864, 552960, 128000},
+        {C2Config::LEVEL_HEVC_MAIN_2, 122880, 3686400, 1500000},
+        {C2Config::LEVEL_HEVC_MAIN_2_1, 245760, 7372800, 3000000},
+        {C2Config::LEVEL_HEVC_MAIN_3, 552960, 16588800, 6000000},
+        {C2Config::LEVEL_HEVC_MAIN_3_1, 983040, 33177600, 10000000},
+        {C2Config::LEVEL_HEVC_MAIN_4, 2228224, 66846720, 12000000},
+        {C2Config::LEVEL_HEVC_MAIN_4_1, 2228224, 133693440, 20000000},
+        {C2Config::LEVEL_HEVC_MAIN_5, 8912896, 267386880, 25000000},
+        {C2Config::LEVEL_HEVC_MAIN_5_1, 8912896, 534773760, 40000000},
+        {C2Config::LEVEL_HEVC_MAIN_5_2, 8912896, 1069547520, 60000000},
+};
 }  // namespace
+
+uint32_t maxFramerateForLevelHEVC(C2Config::level_t level, const ui::Size& videoSize) {
+    const uint64_t area = std::max<uint64_t>(1, static_cast<uint64_t>(videoSize.width) *
+                                                        static_cast<uint64_t>(videoSize.height));
+    uint64_t sampleRate = kHEVCLimits[std::size(kHEVCLimits) - 1].maxLumaSR;
+    for (const HEVCLevelLimits& limit : kHEVCLimits) {
+        if (limit.level == level) sampleRate = limit.maxLumaSR;
+    }
+    return static_cast<uint32_t>(std::max<uint64_t>(1, sampleRate / area));
+}
 
 //static
 C2Config::level_t EncodeInterface::lowestConfigLevel = C2Config::LEVEL_UNUSED;
@@ -155,6 +186,34 @@ C2R EncodeInterface::VP9ProfileLevelSetter(bool /*mayBlock*/,
     }
 
     return C2R::Ok();
+}
+
+// static
+C2R EncodeInterface::HEVCProfileLevelSetter(
+        bool /*mayBlock*/, C2P<C2StreamProfileLevelInfo::output>& info,
+        const C2P<C2StreamPictureSizeInfo::input>& videoSize,
+        const C2P<C2StreamFrameRateInfo::output>& frameRate,
+        const C2P<C2StreamBitrateInfo::output>& bitrate) {
+    // The input is always 8 bit 4:2:0, other profiles make no sense.
+    if (info.v.profile != C2Config::PROFILE_HEVC_MAIN) {
+        info.set().profile = C2Config::PROFILE_HEVC_MAIN;
+    }
+
+    const uint64_t lumaPS = static_cast<uint64_t>(videoSize.v.width) * videoSize.v.height;
+    const double lumaSR = static_cast<double>(lumaPS) * frameRate.v.value;
+    for (const HEVCLevelLimits& limit : kHEVCLimits) {
+        if (lumaPS > limit.maxLumaPS || lumaSR > limit.maxLumaSR || bitrate.v.value > limit.maxBR) {
+            continue;
+        }
+        // The lowest level that is enough. Keep a higher one if the client asked for it.
+        if (!info.F(info.v.level).supportsAtAll(info.v.level) || info.v.level < limit.level) {
+            info.set().level = limit.level;
+        }
+        return C2R::Ok();
+    }
+
+    ALOGE("Unable to find proper level with current config, requested level (%u).", info.v.level);
+    return C2R(C2SettingResultBuilder::BadValue(info.F(info.v.level)));
 }
 
 // static
@@ -303,6 +362,27 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
                                                  C2Config::LEVEL_VP9_6_1,
                                                  C2Config::LEVEL_VP9_6_2})})
                         .withSetter(VP9ProfileLevelSetter, mInputVisibleSize, mFrameRate, mBitrate)
+                        .build());
+    } else if (caps.codec == VideoCodec::HEVC) {
+        outputMime = MEDIA_MIMETYPE_VIDEO_HEVC;
+        addParameter(
+                DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+                        .withDefault(new C2StreamProfileLevelInfo::output(
+                                0u, C2Config::PROFILE_HEVC_MAIN, C2Config::LEVEL_HEVC_MAIN_4_1))
+                        .withFields(
+                                {C2F(mProfileLevel, profile).oneOf({C2Config::PROFILE_HEVC_MAIN}),
+                                 C2F(mProfileLevel, level)
+                                         .oneOf({C2Config::LEVEL_HEVC_MAIN_1,
+                                                 C2Config::LEVEL_HEVC_MAIN_2,
+                                                 C2Config::LEVEL_HEVC_MAIN_2_1,
+                                                 C2Config::LEVEL_HEVC_MAIN_3,
+                                                 C2Config::LEVEL_HEVC_MAIN_3_1,
+                                                 C2Config::LEVEL_HEVC_MAIN_4,
+                                                 C2Config::LEVEL_HEVC_MAIN_4_1,
+                                                 C2Config::LEVEL_HEVC_MAIN_5,
+                                                 C2Config::LEVEL_HEVC_MAIN_5_1,
+                                                 C2Config::LEVEL_HEVC_MAIN_5_2})})
+                        .withSetter(HEVCProfileLevelSetter, mInputVisibleSize, mFrameRate, mBitrate)
                         .build());
     } else {
         ALOGE("Unsupported component name: %s", name.c_str());

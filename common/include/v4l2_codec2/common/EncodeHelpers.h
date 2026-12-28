@@ -54,6 +54,10 @@ bool extractSPSPPS(const uint8_t* data, size_t length, std::vector<uint8_t>* sps
 bool extractCSDInfo(std::unique_ptr<C2StreamInitDataInfo::output>* const csd, const uint8_t* data,
                     size_t length);
 
+// Same for an HEVC stream, where the CSD is the VPS, the SPS and the PPS.
+bool extractHEVCCSDInfo(std::unique_ptr<C2StreamInitDataInfo::output>* const csd,
+                        const uint8_t* data, size_t length);
+
 // Prepend the specified |sps| and |pps| NAL units (without start codes) to the H.264 |data| stream.
 // The result is copied into |dst|. The provided |sps| and |pps| data will be updated if an SPS or
 // PPS NAL unit is encountered. Returns the size of the new data, will be 0 if an error occurred.

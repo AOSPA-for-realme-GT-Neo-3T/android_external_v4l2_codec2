@@ -17,6 +17,9 @@ public:
     // Type of a SPS NAL unit.
     static constexpr uint8_t kIDRType = 19;  //IDR_W_RADL
     static constexpr uint8_t kSPSType = 33;
+    // Types of the other parameter set NAL units.
+    static constexpr uint8_t kVPSType = 32;
+    static constexpr uint8_t kPPSType = 34;
 
     HEVCNalParser(const uint8_t* data, size_t length);
     ~HEVCNalParser() = default;

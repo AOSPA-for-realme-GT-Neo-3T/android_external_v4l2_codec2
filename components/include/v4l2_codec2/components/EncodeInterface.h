@@ -25,6 +25,9 @@ namespace android {
 
 // Codec 2.0 interface describing the V4L2EncodeComponent. This interface is used by the codec 2.0
 // framework to query the component's capabilities and request configuration changes.
+// Highest frame rate the HEVC |level| allows for pictures of |videoSize|, at least 1.
+uint32_t maxFramerateForLevelHEVC(C2Config::level_t level, const ui::Size& videoSize);
+
 class EncodeInterface : public C2InterfaceHelper {
 public:
     EncodeInterface(const C2String& name, std::shared_ptr<C2ReflectorHelper> helper,
@@ -66,6 +69,11 @@ protected:
                                      const C2P<C2StreamPictureSizeInfo::input>& videosize,
                                      const C2P<C2StreamFrameRateInfo::output>& frameRate,
                                      const C2P<C2StreamBitrateInfo::output>& bitrate);
+
+    static C2R HEVCProfileLevelSetter(bool mayBlock, C2P<C2StreamProfileLevelInfo::output>& info,
+                                      const C2P<C2StreamPictureSizeInfo::input>& videosize,
+                                      const C2P<C2StreamFrameRateInfo::output>& frameRate,
+                                      const C2P<C2StreamBitrateInfo::output>& bitrate);
 
     static C2R SizeSetter(bool mayBlock, C2P<C2StreamPictureSizeInfo::input>& videoSize);
 

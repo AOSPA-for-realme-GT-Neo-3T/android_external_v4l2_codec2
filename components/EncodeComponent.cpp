@@ -700,6 +700,9 @@ bool EncodeComponent::updateEncodingParameters() {
         C2Config::level_t outputLevel = mInterface->getOutputLevel();
         ui::Size inputSize = mInterface->getInputVisibleSize();
         mMaxFramerate = maxFramerateForLevelH264(outputLevel, inputSize);
+    } else if (outputProfile == C2Config::PROFILE_HEVC_MAIN) {
+        mMaxFramerate = maxFramerateForLevelHEVC(mInterface->getOutputLevel(),
+                                                 mInterface->getInputVisibleSize());
     }
 
     return true;
@@ -883,7 +886,10 @@ void EncodeComponent::onOutputBufferDone(size_t dataSize, int64_t timestamp, boo
         ALOGV("No CSD submitted yet, extracting CSD");
         std::unique_ptr<C2StreamInitDataInfo::output> csd;
         C2ReadView view = constBlock.map().get();
-        if (!extractCSDInfo(&csd, view.data(), view.capacity())) {
+        const bool extracted = isH264Profile(mInterface->getOutputProfile())
+                                       ? extractCSDInfo(&csd, view.data(), view.capacity())
+                                       : extractHEVCCSDInfo(&csd, view.data(), view.capacity());
+        if (!extracted) {
             ALOGE("Failed to extract CSD");
             reportError(C2_CORRUPTED);
             return;
