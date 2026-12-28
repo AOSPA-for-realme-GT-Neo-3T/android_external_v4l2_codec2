@@ -677,6 +677,15 @@ bool V4L2Encoder::configureH264(C2Config::profile_t outputProfile,
         return false;
     }
 
+    // CABAC needs about 10% less than CAVLC for the same quality. Baseline doesn't have it.
+    if (profile == V4L2_MPEG_VIDEO_H264_PROFILE_MAIN || profile == V4L2_MPEG_VIDEO_H264_PROFILE_HIGH) {
+        if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
+                                  {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
+                                               V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC)})) {
+            ALOGW("Failed to select CABAC, keeping the entropy coding of the device");
+        }
+    }
+
     std::vector<V4L2ExtCtrl> h264Ctrls;
 
     // No B-frames, for lowest decoding latency.
