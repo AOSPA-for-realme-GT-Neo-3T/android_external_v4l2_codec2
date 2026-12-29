@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <optional>
 #include <vector>
 
@@ -37,6 +38,13 @@ constexpr size_t kMaxBitstreamBufferSizeInBytes = 2 * 1024 * 1024;  // 2MB
 constexpr int k1080PSizeInPixels = 1920 * 1080;
 // The frame size for 1440p (QHD) video in pixels.
 constexpr int k1440PSizeInPixels = 2560 * 1440;
+
+// Buffers of the device's input queue. They hold no memory of their own, but the driver keeps what was
+// in each of them last mapped: enough for all buffers of a recorder's surface.
+constexpr size_t kInputSlots = 32;
+
+// The sizes of the blocks that go to the client are multiples of this.
+constexpr size_t kOutputCopyAlignment = 64 * 1024;
 
 // Makes the CPU's view of a block match memory again. The encoder doesn't snoop the caches, and with
 // DMABUF memory the V4L2 queue leaves that to the owner of the buffers: without it the CPU may read
@@ -406,8 +414,8 @@ void V4L2Encoder::handleFlushRequest() {
     for (auto& buf : mInputBuffers) {
         buf = nullptr;
     }
-    for (auto& buf : mOutputBuffers) {
-        buf = nullptr;
+    for (size_t i = 0; i < mOutputBuffers.size(); ++i) {
+        if (mOutputBuffers[i]) mIdleOutputBuffers[i] = std::move(mOutputBuffers[i]);
     }
 
     // Streaming and polling on the V4L2 device input and output queues will be resumed once new
@@ -796,6 +804,28 @@ void V4L2Encoder::serviceDeviceTask(bool /*event*/) {
     ALOGV("%s() - done", __func__);
 }
 
+// The buffer that had this memory last, if possible. For other memory than the last time the driver
+// has to make a new mapping, and to remove the old one takes milliseconds on SM8250: its SMMU has to
+// forget one page after the other.
+std::optional<V4L2WritableBufferRef> V4L2Encoder::getFreeInputBuffer(int fd) {
+    struct stat st;
+    const ino_t dmabuf = ::fstat(fd, &st) == 0 ? st.st_ino : 0;
+    std::optional<size_t> best;
+    for (size_t i = 0; i < mInputSlots.size(); ++i) {
+        if (mInputBuffers[i]) continue;
+        if (dmabuf != 0 && mInputSlots[i].dmabuf == dmabuf) {
+            best = i;
+            break;
+        }
+        // Else one never used, or not for the longest time.
+        if (!best || mInputSlots[i].used < mInputSlots[*best].used) best = i;
+    }
+    auto buffer = best ? mInputQueue->getFreeBuffer(*best) : std::nullopt;
+    if (!buffer) buffer = mInputQueue->getFreeBuffer();
+    if (buffer) mInputSlots[buffer->bufferId()] = {.dmabuf = dmabuf, .used = ++mInputSlotUses};
+    return buffer;
+}
+
 bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
     ALOG_ASSERT(mInputQueue->freeBuffersCount() > 0);
@@ -811,7 +841,7 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
 
     ALOGV("%s(): queuing input buffer (index: %" PRId64 ")", __func__, index);
 
-    auto buffer = mInputQueue->getFreeBuffer();
+    auto buffer = getFreeInputBuffer(frame->fds()[0]);
     if (!buffer) {
         ALOGE("Failed to get free buffer from device input queue");
         return false;
@@ -887,15 +917,17 @@ bool V4L2Encoder::enqueueOutputBuffer() {
         return false;
     }
 
-    std::unique_ptr<BitstreamBuffer> bitstreamBuffer;
-    mFetchOutputBufferCb.Run(mOutputBufferSize, &bitstreamBuffer);
-    if (!bitstreamBuffer) {
+    size_t bufferId = buffer->bufferId();
+
+    std::unique_ptr<BitstreamBuffer> bitstreamBuffer = std::move(mIdleOutputBuffers[bufferId]);
+    if (!bitstreamBuffer || bitstreamBuffer->size < mOutputBufferSize) {
+        mFetchOutputBufferCb.Run(mOutputBufferSize, &bitstreamBuffer);
+    }
+    if (!bitstreamBuffer || !bitstreamBuffer->dmabuf) {
         ALOGE("Failed to fetch output block");
         onError();
         return false;
     }
-
-    size_t bufferId = buffer->bufferId();
 
     std::vector<int> fds;
     fds.push_back(bitstreamBuffer->dmabuf->handle()->data[0]);
@@ -993,54 +1025,57 @@ bool V4L2Encoder::dequeueOutputBuffer() {
         return false;
     }
 
-    std::unique_ptr<BitstreamBuffer> bitstreamBuffer =
-            std::move(mOutputBuffers[buffer->bufferId()]);
-    syncBlock(*bitstreamBuffer->dmabuf, DMA_BUF_SYNC_READ);
+    // The device goes on with this memory, the client gets a copy of the few bytes in it: to map
+    // new memory for every frame costs the CPU milliseconds, see getFreeInputBuffer().
+    std::unique_ptr<BitstreamBuffer>& bitstreamBuffer = mIdleOutputBuffers[buffer->bufferId()];
+    bitstreamBuffer = std::move(mOutputBuffers[buffer->bufferId()]);
     if (encodedDataSize > 0) {
-        if (!mInjectParamsBeforeIDR) {
-            // No need to inject SPS or PPS before IDR frames, we can just return the buffer as-is.
-            mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
-                                    buffer->isKeyframe(), std::move(bitstreamBuffer));
-        } else if (!buffer->isKeyframe()) {
-            // We need to inject SPS and PPS before IDR frames, but this frame is not a key frame.
-            // We can return the buffer as-is, but need to update our SPS and PPS cache if required.
-            C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
-                    bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
-            C2ReadView readView = constBlock.map().get();
-            extractSPSPPS(readView.data(), encodedDataSize, &mCachedSPS, &mCachedPPS);
-            mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
-                                    buffer->isKeyframe(), std::move(bitstreamBuffer));
-        } else {
-            // We need to inject our cached SPS and PPS NAL units to the IDR frame. It's possible
-            // this frame already has SPS and PPS NAL units attached, in which case we only need to
-            // update our cached SPS and PPS.
-            C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
-                    bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
-            C2ReadView readView = constBlock.map().get();
+        syncBlock(*bitstreamBuffer->dmabuf, DMA_BUF_SYNC_READ);
+        C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
+                bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
+        C2ReadView readView = constBlock.map().get();
+        const bool keyframe = buffer->isKeyframe();
 
-            // Allocate a new buffer to copy the data with prepended SPS and PPS into.
-            std::unique_ptr<BitstreamBuffer> prependedBitstreamBuffer;
-            mFetchOutputBufferCb.Run(mOutputBufferSize, &prependedBitstreamBuffer);
-            if (!prependedBitstreamBuffer) {
-                ALOGE("Failed to fetch output block");
+        size_t size = encodedDataSize;
+        if (mInjectParamsBeforeIDR) {
+            if (keyframe) {
+                // Room for our cached SPS and PPS NAL units and for longer start codes.
+                size += mCachedSPS.size() + mCachedPPS.size() + 1024;
+            } else {
+                // Update our SPS and PPS cache if required.
+                extractSPSPPS(readView.data(), encodedDataSize, &mCachedSPS, &mCachedPPS);
+            }
+        }
+
+        // Few different sizes, so that the block pool can use them again.
+        std::unique_ptr<BitstreamBuffer> copy;
+        mFetchOutputBufferCb.Run((size + kOutputCopyAlignment - 1) / kOutputCopyAlignment * kOutputCopyAlignment, &copy);
+        if (!copy || !copy->dmabuf) {
+            ALOGE("Failed to fetch output block");
+            onError();
+            return false;
+        }
+        {
+            C2WriteView writeView = copy->dmabuf->map().get();
+            if (readView.error() != C2_OK || writeView.error() != C2_OK) {
+                ALOGE("Failed to map output blocks");
                 onError();
                 return false;
             }
-            C2WriteView writeView = prependedBitstreamBuffer->dmabuf->map().get();
-
-            // If there is not enough space in the output buffer just return the original buffer.
-            size_t newSize = prependSPSPPSToIDR(readView.data(), encodedDataSize, writeView.data(),
-                                                writeView.size(), &mCachedSPS, &mCachedPPS);
-            // The encoder gets this block some time too: nothing may stay in the caches.
-            syncBlock(*prependedBitstreamBuffer->dmabuf, DMA_BUF_SYNC_WRITE);
-            if (newSize > 0) {
-                mOutputBufferDoneCb.Run(newSize, timestamp.InMicroseconds(), buffer->isKeyframe(),
-                                        std::move(prependedBitstreamBuffer));
-            } else {
-                mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
-                                        buffer->isKeyframe(), std::move(bitstreamBuffer));
+            // We need to inject our cached SPS and PPS NAL units to the IDR frame. It's possible
+            // this frame already has them, in which case only the cache is updated.
+            size_t newSize = 0;
+            if (mInjectParamsBeforeIDR && keyframe) {
+                newSize = prependSPSPPSToIDR(readView.data(), encodedDataSize, writeView.data(),
+                                             writeView.size(), &mCachedSPS, &mCachedPPS);
             }
+            if (newSize == 0) {
+                memcpy(writeView.data(), readView.data(), encodedDataSize);
+                newSize = encodedDataSize;
+            }
+            size = newSize;
         }
+        mOutputBufferDoneCb.Run(size, timestamp.InMicroseconds(), keyframe, std::move(copy));
     }
 
     // If the buffer is marked as last and we were flushing the encoder, flushing is now done.
@@ -1072,12 +1107,13 @@ bool V4L2Encoder::createInputBuffers() {
 
     // No memory is allocated here, we just generate a list of buffers on the input queue, which
     // will hold memory handles to the real buffers.
-    if (mInputQueue->allocateBuffers(kInputBufferCount, V4L2_MEMORY_DMABUF) < kInputBufferCount) {
+    if (mInputQueue->allocateBuffers(kInputSlots, V4L2_MEMORY_DMABUF) < kInputBufferCount) {
         ALOGE("Failed to create V4L2 input buffers.");
         return false;
     }
 
     mInputBuffers.resize(mInputQueue->allocatedBuffersCount());
+    mInputSlots.assign(mInputBuffers.size(), {});
     return true;
 }
 
@@ -1096,6 +1132,7 @@ bool V4L2Encoder::createOutputBuffers() {
     }
 
     mOutputBuffers.resize(mOutputQueue->allocatedBuffersCount());
+    mIdleOutputBuffers.resize(mOutputBuffers.size());
     return true;
 }
 
@@ -1117,6 +1154,7 @@ void V4L2Encoder::destroyOutputBuffers() {
     if (!mOutputQueue || mOutputQueue->allocatedBuffersCount() == 0) return;
     mOutputQueue->deallocateBuffers();
     mOutputBuffers.clear();
+    mIdleOutputBuffers.clear();
 }
 
 void V4L2Encoder::onError() {

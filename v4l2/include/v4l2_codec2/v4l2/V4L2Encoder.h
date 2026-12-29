@@ -6,6 +6,7 @@
 #define ANDROID_V4L2_CODEC2_V4L2_V4L2_ENCODER_H
 
 #include <stdint.h>
+#include <sys/types.h>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -24,6 +25,7 @@ struct BitstreamBuffer;
 struct VideoFramePlane;
 class V4L2Device;
 class V4L2Queue;
+class V4L2WritableBufferRef;
 
 class V4L2Encoder : public VideoEncoder {
 public:
@@ -115,6 +117,8 @@ private:
     // Service I/O on the V4L2 device, called by the V4L2 device poller.
     void serviceDeviceTask(bool event);
 
+    // Get a free buffer of the device input queue for the dma-buf |fd|.
+    std::optional<V4L2WritableBufferRef> getFreeInputBuffer(int fd);
     // Enqueue an input buffer to be encoded on the device input queue. Returns whether the
     // operation was successful.
     bool enqueueInputBuffer(std::unique_ptr<InputFrame> frame);
@@ -175,8 +179,17 @@ private:
 
     // List of frames associated with each buffer in the V4L2 device input queue.
     std::vector<std::unique_ptr<InputFrame>> mInputBuffers;
+    // The dma-buf that was in each of these buffers last, and when.
+    struct InputSlot {
+        ino_t dmabuf = 0;
+        uint64_t used = 0;
+    };
+    std::vector<InputSlot> mInputSlots;
+    uint64_t mInputSlotUses = 0;
     // List of bitstream buffers associated with each buffer in the V4L2 device output queue.
     std::vector<std::unique_ptr<BitstreamBuffer>> mOutputBuffers;
+    // The bitstream buffers of the ones that are not queued. They stay with their buffer.
+    std::vector<std::unique_ptr<BitstreamBuffer>> mIdleOutputBuffers;
 
     // Callbacks to be triggered on various events.
     FetchOutputBufferCB mFetchOutputBufferCb;
