@@ -13,6 +13,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -882,7 +884,10 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
         buffer->setPlaneDataOffset(0, planes[0].mOffset);
         bytesUsed += planes[0].mOffset;
         // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
-        buffer->setPlaneSize(0, bytesUsed);
+        // The driver rounds its size up to a page and refuses a smaller one, for example with
+        // 1080x2400. The size of the buffer itself counts.
+        const off_t dmabufSize = lseek(fds[0], 0, SEEK_END);
+        buffer->setPlaneSize(0, std::max(bytesUsed, dmabufSize > 0 ? size_t(dmabufSize) : 0));
         buffer->setPlaneBytesUsed(0, bytesUsed);
         // We only have one memory plane so we shall submit only one FD. The others are duplicates
         // of the first one anyway.
